@@ -156,7 +156,11 @@ LAYOUT_KEYS = ("section", "ui", "groups", "visible_when", "options_when", "label
                "note",
                # How few options a multichoice may be left with; absent means
                # none is a meaningful answer.
-               "min_selected")
+               "min_selected",
+               # A number's bounds and step, for the slider that `ui: "slider"`
+               # asks for (or the range of its spin box). Presentation: the
+               # tool's own check is what refuses a value outside them.
+               "min", "max", "step")
 
 LAYOUT_MODULE = "layout"
 
@@ -947,9 +951,47 @@ def layout_for(package, arguments):
             )
         if name in arguments:
             _check_groups(where, hints, arguments[name])
+            _check_bounds(where, hints, arguments[name])
         _check_visible_when(where, hints, arguments)
         _check_visible_when(where, hints, arguments, key="required_when")
     return declared
+
+
+def _check_bounds(where, hints, argument):
+    """A slider needs both ends, and bounds only make sense on a number.
+
+    Refused here, where the tool is written, rather than at the server's boot
+    or in a panel that silently falls back to a spin box.
+    """
+    given = {key: hints[key] for key in ("min", "max", "step") if key in hints}
+    slider = hints.get("ui") == "slider"
+    if not given and not slider:
+        return
+    if argument.get("type") not in ("int", "float") or argument.get("choices"):
+        raise SchemaError(
+            "{}: 'min', 'max', 'step' and a slider only apply to an int or a "
+            "float.".format(where)
+        )
+    for key, value in given.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SchemaError("{}: '{}' must be a number.".format(where, key))
+    if slider and ("min" not in given or "max" not in given):
+        raise SchemaError("{}: a slider needs both 'min' and 'max'.".format(where))
+    if "min" in given and "max" in given and given["min"] >= given["max"]:
+        raise SchemaError("{}: 'min' must be below 'max'.".format(where))
+    if "step" in given and given["step"] <= 0:
+        raise SchemaError("{}: 'step' must be positive.".format(where))
+    if argument.get("type") == "int" and any(
+        isinstance(value, float) and not value.is_integer() for value in given.values()
+    ):
+        raise SchemaError("{}: an int's bounds must be whole numbers.".format(where))
+    default = argument.get("default")
+    if default is not None and (
+        ("min" in given and default < given["min"]) or ("max" in given and default > given["max"])
+    ):
+        raise SchemaError(
+            "{}: the default {} lies outside the bounds.".format(where, default)
+        )
 
 
 def _check_groups(where, hints, argument):

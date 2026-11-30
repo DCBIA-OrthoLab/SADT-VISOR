@@ -145,3 +145,29 @@ def test_a_crop_opens_on_top_of_the_scan_it_was_cut_from(tmp_path, side):
         np.asanyarray(scan.dataobj).astype(np.float32),
         (shifted @ inverse[:3, :3].T + inverse[:3, 3]).T, order=1, mode="nearest")
     assert np.corrcoef(off, values.ravel())[0, 1] < 0.99
+
+
+def test_a_larger_or_smaller_box_keeps_the_centre_of_the_default_one(tmp_path):
+    default, _ = _crop(tmp_path / "d")
+    other, out = _crop(tmp_path / "o", crop.CropSettings(shape=(128, 64, 160)))
+
+    assert nib.load(out / "a_R.nii.gz").shape == (128, 64, 160)
+    assert other.report["box_mm"] == [38.4, 19.2, 48.0]
+    for side in ("R", "L"):
+        assert other.report["sides"][side]["box_centre"] == default.report["sides"][side]["box_centre"]
+
+
+def test_the_default_box_is_written_as_before(tmp_path):
+    explicit, out_a = _crop(tmp_path / "a", crop.CropSettings(shape=(96, 112, 80)))
+    _, out_b = _crop(tmp_path / "b")
+
+    for side in ("R", "L"):
+        a = np.asanyarray(nib.load(out_a / f"a_{side}.nii.gz").dataobj)
+        b = np.asanyarray(nib.load(out_b / f"a_{side}.nii.gz").dataobj)
+        assert np.array_equal(a, b)
+
+
+@pytest.mark.parametrize("shape", [(100, 112, 80), (96, 112, 16), (96, 112, 272), (96, 112), (0, 112, 80)])
+def test_a_box_side_off_the_grid_or_out_of_bounds_is_refused(shape):
+    with pytest.raises(ValueError, match="multiple of 16"):
+        crop.CropSettings(shape=shape)

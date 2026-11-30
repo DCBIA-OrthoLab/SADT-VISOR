@@ -560,3 +560,14 @@ def test_a_reason_quoting_a_file_name_with_spaces_keeps_none_of_it():
 
     text = _safe_reason("could not read /work/in/Aaa Bbb Ccc.nii.gz: bad header")
     assert "Bbb" not in text and "Ccc" not in text and "Aaa" not in text
+
+
+def test_the_box_sliders_snap_to_what_the_box_accepts():
+    """The panel offers exactly the sizes CropSettings accepts, no other."""
+    from sadt_tmj_crop import crop, layout
+
+    for name in ("box_width", "box_length", "box_height"):
+        hints = layout.LAYOUT[name]
+        assert hints["ui"] == "slider"
+        assert (hints["min"], hints["max"], hints["step"]) == (
+            crop.SHAPE_MIN, crop.SHAPE_MAX, crop.SHAPE_STEP)

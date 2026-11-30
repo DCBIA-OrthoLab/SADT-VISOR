@@ -233,7 +233,7 @@ def _inputs_by_key(scans: Path) -> dict:
 
 
 def crop_scans(scans, output_dir, scale_by, scale, sup, sides="Left and Right",
-               outputs=()) -> Path:
+               outputs=(), shape=crop.DEFAULT_SHAPE) -> Path:
     """Crop the requested joints of every CBCT under `scans`; returns `output_dir`.
 
     The oriented scan and the mandible segmentation are copied next to the
@@ -250,7 +250,7 @@ def crop_scans(scans, output_dir, scale_by, scale, sup, sides="Left and Right",
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
-        settings = crop.CropSettings(scale_by=scale_by, scale=scale)
+        settings = crop.CropSettings(shape=shape, scale_by=scale_by, scale=scale)
     except ValueError as error:
         raise ToolInputError(str(error)) from None
 

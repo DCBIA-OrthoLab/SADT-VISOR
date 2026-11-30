@@ -24,6 +24,9 @@ def run(
     outputs: list[Literal["Oriented scan", "Mandible segmentation"]] = [],
     scale_by: Literal["none", "mandible-volume"] = "none",
     scale: float = 0.0,
+    box_width: int = 96,
+    box_length: int = 112,
+    box_height: int = 80,
     *,
     sup=None,
 ) -> Path:
@@ -50,6 +53,12 @@ def run(
             volume, the voxel count staying the same.
         scale: A fixed scale factor, overriding `scale_by`; 0 means not given.
             Useful to reuse one patient's first time point for the next.
+        box_width: The crop's left-right size, in voxels of 0.3 mm: a multiple
+            of 16 from 32 to 256. The box keeps its centre whatever size is
+            asked for, so a larger one adds context on every side and a smaller
+            one trims it.
+        box_length: The crop's front-back size, in voxels, on the same rule.
+        box_height: The crop's up-down size, in voxels, on the same rule.
 
     Returns:
         The output directory.
@@ -57,4 +66,5 @@ def run(
     return crop_scans(
         scans=scans, output_dir=output_dir, scale_by=scale_by, scale=scale, sup=sup,
         sides=sides, outputs=outputs,
+        shape=(box_width, box_length, box_height),
     )

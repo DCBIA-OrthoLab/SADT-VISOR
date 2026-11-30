@@ -685,6 +685,67 @@ def test_groups_on_an_argument_with_no_choices_fails(tmp_path):
     assert "has none" in describe(root).stderr
 
 
+SLIDER_TOOL = """
+    def run(output_dir: Path, width: int = 96, ratio: float = 0.5, name: str = "a") -> Path:
+        \"\"\"Do a thing.
+
+        Args:
+            output_dir: Where the results are written.
+            width: How wide.
+            ratio: How much.
+            name: What it is called.
+        \"\"\"
+        return output_dir
+"""
+
+
+def test_a_slider_publishes_its_bounds_and_step(tmp_path):
+    root = make_tool(tmp_path, SLIDER_TOOL)
+    make_layout(root, '''
+        LAYOUT = {"width": {"ui": "slider", "min": 32, "max": 256, "step": 16}}
+    ''')
+
+    width = json.loads(describe(root).stdout)["arguments"]["width"]
+
+    assert (width["ui"], width["min"], width["max"], width["step"]) == ("slider", 32, 256, 16)
+    assert width["default"] == 96
+
+
+def test_a_float_may_carry_bounds_without_a_slider(tmp_path):
+    root = make_tool(tmp_path, SLIDER_TOOL)
+    make_layout(root, 'LAYOUT = {"ratio": {"min": 0, "max": 1, "step": 0.1}}')
+
+    ratio = json.loads(describe(root).stdout)["arguments"]["ratio"]
+
+    assert (ratio["min"], ratio["max"], ratio["step"]) == (0, 1, 0.1)
+    assert "ui" not in ratio
+
+
+@pytest.mark.parametrize("hints, message", [
+    ('{"ui": "slider", "min": 0}', "needs both"),
+    ('{"min": 256, "max": 32}', "below"),
+    ('{"min": 0, "max": 10, "step": 0}', "positive"),
+    ('{"min": "a", "max": 10}', "must be a number"),
+    ('{"min": 0, "max": 10}', "outside the bounds"),
+])
+def test_bounds_a_slider_cannot_honour_fail(tmp_path, hints, message):
+    """A panel that quietly fell back to a spin box would read as working."""
+    root = make_tool(tmp_path, SLIDER_TOOL)
+    make_layout(root, 'LAYOUT = {"width": %s}' % hints)
+
+    result = describe(root)
+
+    assert result.returncode == 2
+    assert message in result.stderr
+
+
+def test_bounds_on_a_text_fail(tmp_path):
+    root = make_tool(tmp_path, SLIDER_TOOL)
+    make_layout(root, 'LAYOUT = {"name": {"min": 0, "max": 1}}')
+
+    assert "only apply to an int or a float" in describe(root).stderr
+
+
 # ---------------------------------------------------------------------------
 # require() states a dependency without making the call
 
