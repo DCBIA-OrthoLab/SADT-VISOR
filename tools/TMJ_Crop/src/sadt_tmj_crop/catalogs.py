@@ -4,6 +4,12 @@
 from it), so `tests/test_run.py` checks that the two lists agree.
 """
 
+# The crop box's sides, in voxels. Here, and not in crop.py, because the panel's
+# sliders (layout.py) read them and layout.py must not import numpy.
+BOX_STEP = 16
+BOX_MIN = 32
+BOX_MAX = 256
+
 OUTPUT_ORIENTED_SCAN = "Oriented scan"
 OUTPUT_MANDIBLE = "Mandible segmentation"
 

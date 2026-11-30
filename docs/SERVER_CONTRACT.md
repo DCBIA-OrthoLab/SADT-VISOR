@@ -140,7 +140,8 @@ Three things to build against:
   on every tool that cannot, so nothing written before supervisors existed
   changes. See §5.
 - **The layout keys ride on the arguments they describe.** `label`, `section`,
-  `ui`, `groups`, `visible_when` and `hidden` are merged in from the tool's
+  `ui`, `groups`, `visible_when`, `hidden` and a number's `min`, `max` and
+  `step` (what its slider needs) are merged in from the tool's
   `layout.py`; the server publishes them untouched and `validate()` ignores
   every one. A key the server does not name is silently dropped, so the set is
   a joint decision rather than something either side can extend alone --

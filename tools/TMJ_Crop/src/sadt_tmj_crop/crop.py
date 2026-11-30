@@ -16,8 +16,18 @@ them, so importing this package for its schema costs none of them.
 
 from dataclasses import dataclass, field
 
+from . import catalogs
+
 # What `scale_by` may be; `run()` publishes the same two as its choices.
 SCALE_BY = ("none", "mandible-volume")
+
+# The box the clinic validated, in voxels (x: left-right, y: front-back, z: up-down).
+DEFAULT_SHAPE = (96, 112, 80)
+# What a caller may ask for: each side a multiple of 16 (a network halves it four
+# times), within these bounds.
+SHAPE_STEP = catalogs.BOX_STEP
+SHAPE_MIN = catalogs.BOX_MIN
+SHAPE_MAX = catalogs.BOX_MAX
 
 # The two porions, which anchor each side's search window.
 PORION = {"R": "RPo", "L": "LPo"}
@@ -32,7 +42,7 @@ class CropSettings:
     network can halve it four times.
     """
 
-    shape: tuple = (96, 112, 80)
+    shape: tuple = DEFAULT_SHAPE
     spacing: float = 0.3
     # Top voxel centre above the condyle top (fossa roof), before scaling.
     above_top_mm: float = 10.8
@@ -57,6 +67,19 @@ class CropSettings:
     scale: float = 0.0
 
     def __post_init__(self):
+        try:
+            shape = tuple(int(n) for n in self.shape)
+        except (TypeError, ValueError):
+            raise ValueError("the box size must be three whole numbers of voxels") from None
+        if len(shape) != 3 or any(
+            n != float(v) or n % SHAPE_STEP or not SHAPE_MIN <= n <= SHAPE_MAX
+            for n, v in zip(shape, self.shape)
+        ):
+            raise ValueError(
+                f"each side of the box must be a multiple of {SHAPE_STEP} voxels "
+                f"between {SHAPE_MIN} and {SHAPE_MAX}"
+            )
+        object.__setattr__(self, "shape", shape)
         if self.scale_by not in SCALE_BY:
             raise ValueError(f"scale_by must be one of {', '.join(SCALE_BY)}")
         try:
@@ -241,6 +264,10 @@ def crop_scan(scan_path, landmarks_path, mask_path, reference, used, dropped,
 
     shape = tuple(settings.shape)
     half = (np.array(shape) - 1) / 2.0 * spacing  # centre to the outer voxel centres
+    # The box is centred where the validated one is, whatever size is asked for:
+    # it grows or shrinks around that point, so the anchors below are measured
+    # against the default box, not this one.
+    anchor_half = (np.array(DEFAULT_SHAPE) - 1) / 2.0 * spacing
     report = {
         "scan": name,
         "landmarks_used": common,
@@ -265,8 +292,8 @@ def crop_scan(scan_path, landmarks_path, mask_path, reference, used, dropped,
             continue
         top, head, _ = found
         centre = head.copy()
-        centre[1] = head[1] + settings.anterior_mm * scale - half[1]
-        centre[2] = top[2] + settings.above_top_mm * scale - half[2]
+        centre[1] = head[1] + settings.anterior_mm * scale - anchor_half[1]
+        centre[2] = top[2] + settings.above_top_mm * scale - anchor_half[2]
         crop = sample_box(volume, inverse_affine, translation, centre, shape, spacing,
                           mirror=(side == "L"), fill=fill)
         distance = float(np.linalg.norm(top - porion))
