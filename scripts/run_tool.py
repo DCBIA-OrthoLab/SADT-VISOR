@@ -96,7 +96,33 @@ MAX_SUPERVISOR_DEPTH = 10
 # something a client may ignore does not need it.
 #   1  the command line only (before `start()`)
 #   2  start() / Job, structured errors, SADT_TOOLS_DIR, SADT_DATA_DIR
-SUPERVISOR_API = 2
+#   3  pauses: `stop_after`, SADT_PAUSE_DIR / SADT_RESUME, `ToolStopped`, `rewind_to`
+SUPERVISOR_API = 3
+
+# -- pauses (quality-control checkpoints) -----------------------------------
+# The same contract the server's runner implements (VISOR-serve,
+# server/execution/runner.py), reduced to what one machine needs: no admission,
+# no measurements, no archive. The names below are pinned equal to the runner's
+# by a test, because a tool and a client are written against one vocabulary.
+STOP_AFTER_ARGUMENT = "stop_after"
+STOP_PATH_SEPARATOR = "/"
+# The stops addressed to THIS level, as JSON, handed down by the level above.
+STOPS_VARIABLE = "SADT_STOP_AFTER"
+# Set on a run that carries on from a pause: what a nested call already
+# produced is read back instead of recomputed.
+RESUME_VARIABLE = "SADT_RESUME"
+# Where a pausable run keeps its steps, beside the job and outliving it. A
+# client sets it on the ROOT run; the supervisor sets it for each nested call
+# to that call's own folder. Unset: nothing is kept and nothing can pause.
+PAUSE_DIR_VARIABLE = "SADT_PAUSE_DIR"
+SUP_DIRNAME = "sup"
+MEMO_FILE = "memo.json"
+STOPPED_FILE = "stopped.json"
+RESUME_DIRNAME = "resume"
+STOPPED_AFTER_KEY = "stopped_after"
+PASSED_STOPS_KEY = "passed_stops"
+QUALITY_CONTROL_KIND = "quality_control"
+_ALL_STEPS = frozenset({"*"})
 
 sys.path.insert(0, str(SCRIPTS))
 import describe  # noqa: E402  -- one annotation vocabulary, not two
@@ -138,6 +164,138 @@ def write_result(path, payload):
 
 def error_payload(error):
     return {"kind": "error", "type": type(error).__name__, "message": str(error)}
+
+
+class QualityControlStop(BaseException):
+    """A run stopping where it was ASKED to stop, which is not a failure.
+
+    A BaseException on purpose, as in the server's runner: a tool cannot import
+    this class, so it cannot write `except QualityControlStop: raise`, and every
+    `except Exception` it wraps around a `sup.run()` would otherwise turn "the
+    reader asked to stop here" into "that step failed".
+    """
+
+    def __init__(self, name):
+        super().__init__("stopped after {}".format(name))
+        self.name = name
+
+
+class ToolStopped(Exception):
+    """What `Job.result()` raises for a run that paused at a checkpoint.
+
+    Not an error: the run is waiting to be carried on. `stopped_after` is the
+    checkpoint as a caller can arm it again (`ASO/ALI_CBCT`), `produced` the
+    step folders that ran, in order (`01_ASO`), `pause_dir` where they are, and
+    `output_dir` the stopped tool's own output, or None.
+    """
+
+    def __init__(self, stopped_after, produced=(), pause_dir=None, output_dir=None):
+        super().__init__("stopped after {}".format(stopped_after))
+        self.stopped_after = stopped_after
+        self.produced = tuple(produced)
+        self.pause_dir = pause_dir
+        self.output_dir = output_dir
+
+
+def wanted_steps(value):
+    """The steps a `stop_after` names: a `{step: ticked}` dict, a list, or True."""
+    if value is True:
+        return _ALL_STEPS
+    if isinstance(value, dict):
+        return {str(name) for name, on in value.items() if on}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return {str(name) for name in value}
+    if isinstance(value, str) and value.strip():
+        return {part.strip() for part in value.split(",") if part.strip()}
+    return set()
+
+
+def stops_inside(stops, tool):
+    """The entries of `stops` addressed INSIDE a call to `tool`, its name taken off."""
+    below = set()
+    for entry in stops:
+        head, separator, rest = str(entry).partition(STOP_PATH_SEPARATOR)
+        if separator and rest and head == tool:
+            below.add(rest)
+    return below
+
+
+def stop_path(tool, name):
+    """Where a child stopped, said from the parent's side: `ASO` + `ALI_CBCT`."""
+    return tool + STOP_PATH_SEPARATOR + name
+
+
+def inherited_stops():
+    raw = os.environ.get(STOPS_VARIABLE)
+    if not raw:
+        return set()
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        return set()
+    return {str(entry) for entry in entries} if isinstance(entries, list) else set()
+
+
+def passed_stops(pause_dir):
+    """Every checkpoint this run already went past, oldest first."""
+    try:
+        recorded = json.loads((Path(pause_dir) / STOPPED_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    passed = recorded.get(PASSED_STOPS_KEY)
+    return [str(entry) for entry in passed if entry] if isinstance(passed, list) else []
+
+
+def record_stop(pause_dir, name):
+    """Write down the checkpoint this run stands on, and the ones behind it.
+
+    Cumulative: a resume disarms what the run went past, so a reader who armed
+    two checkpoints can carry on past the first and still stop at the second.
+    """
+    try:
+        passed = [entry for entry in passed_stops(pause_dir) if entry != name] + [name]
+        (Path(pause_dir) / STOPPED_FILE).write_text(
+            json.dumps({STOPPED_AFTER_KEY: name, PASSED_STOPS_KEY: passed}), encoding="utf-8")
+    except OSError as error:
+        sys.stderr.write("could not record the stop: {}\n".format(error))
+
+
+def rewind_to(pause_dir, name):
+    """Arm `name` again, and everything the run passed after it.
+
+    Nothing is deleted and no memo is touched: the step's own result is what the
+    reader is being sent back to LOOK at. False when the run never went past
+    `name`, so a caller cannot wait for a checkpoint that will not come.
+    """
+    passed = passed_stops(pause_dir)
+    if name not in passed:
+        return False
+    # A checkpoint INSIDE a callee (`ASO/ALI_CBCT`) is only reached by entering
+    # the callee again, which its recorded answer would otherwise stand in for
+    # (and stop at the bare `ASO` instead): forget the answer of every call on
+    # the way in. What the callee recorded for its own steps is kept.
+    directory = Path(pause_dir)
+    for segment in name.split(STOP_PATH_SEPARATOR)[:-1]:
+        entered = None
+        root = directory / SUP_DIRNAME
+        for candidate in sorted(root.iterdir()) if root.is_dir() else ():
+            if candidate.name.partition("_")[2] == segment:
+                entered = candidate
+                try:
+                    (candidate / MEMO_FILE).unlink()
+                except OSError:
+                    pass
+        if entered is None:
+            break
+        directory = entered
+    kept = passed[:passed.index(name)]
+    try:
+        (Path(pause_dir) / STOPPED_FILE).write_text(
+            json.dumps({STOPPED_AFTER_KEY: kept[-1] if kept else "", PASSED_STOPS_KEY: kept}),
+            encoding="utf-8")
+    except OSError:
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +621,20 @@ def watch_progress():
 # The supervisor
 # ---------------------------------------------------------------------------
 
+# The step folders the supervisor of THIS process ran or replayed, in order: what
+# a stop reports as `produced`. A process is one level, so one list is enough.
+_SLOTS_SEEN = []
+# The stopped tool's own output folder, for the same report.
+_ROOT_OUTPUT = []
+
+
+def _restored(payload):
+    """A result file's payload as `run()` returned it: a `Path` or a dict of them."""
+    if payload["kind"] == "path":
+        return Path(payload["value"])
+    return {key: Path(value) for key, value in payload["value"].items()}
+
+
 class LocalSupervisor:
     """What a tool receives as `sup`, backed by sibling venvs on this machine.
 
@@ -475,7 +647,7 @@ class LocalSupervisor:
     supervisor, which is how nesting works without a special case.
     """
 
-    def __init__(self, out, tmp, depth=0, chain=()):
+    def __init__(self, out, tmp, depth=0, chain=(), stops=(), keep=None):
         # Resolved, because `run()` below starts the callee from a NEUTRAL
         # working directory -- which is what makes "writes only under
         # output_dir" testable -- and a relative path handed across that
@@ -485,6 +657,18 @@ class LocalSupervisor:
         self._depth = depth
         # The tools running above the callee, this one last.
         self._chain = list(chain)
+        # Where the caller asked this run to stop: tool names it calls, names it
+        # declared itself, and `Tool/step` paths into one of those calls. Empty
+        # on an ordinary run, which is what makes `declareQualityControl` free.
+        self._stops = frozenset(stops)
+        # Where this level keeps its steps (`sup/<NN>_<tool>/`), or None: a run
+        # nobody can pause keeps nothing, exactly as before.
+        self._keep = Path(keep).resolve() if keep else None
+        self._calls = 0
+        self._resuming = bool(os.environ.get(RESUME_VARIABLE))
+        # Latched when a memo is missing or names another tool: the slots after
+        # it were numbered by a run that took a different path.
+        self._diverged = False
 
     def run(self, tool, **params):
         # The caller's span of its own bar (`_progress=(start, end)`). The
@@ -504,15 +688,64 @@ class LocalSupervisor:
                     MAX_SUPERVISOR_DEPTH, " -> ".join(self._chain + [tool])
                 )
             )
+        slot = None
+        if self._keep is not None:
+            # A pausable run keeps each call where a resume can find it, under a
+            # name that says its position: `01_ALI_CBCT`.
+            self._calls += 1
+            slot = "{:02d}_{}".format(self._calls, tool)
+            # Whether an earlier call of this level already ran for real (or was
+            # corrected): this one is then not a half-done call to carry on but
+            # one whose input may have changed, so nothing recorded under it may
+            # be trusted.
+            stale = self._diverged
+            remembered = self._memo(slot, tool)
+            if remembered is not None:
+                if self._substitute(slot):
+                    # A reader changed this step's output: everything that was
+                    # computed from it afterwards is out of date.
+                    self._diverged = True
+                _SLOTS_SEEN.append(slot)
+                if tool in self._stops:
+                    raise QualityControlStop(tool)
+                return _restored(remembered["result"])
+            scratch = self._keep / SUP_DIRNAME / slot
+            if stale:
+                shutil.rmtree(str(scratch), ignore_errors=True)
+            scratch.mkdir(parents=True, exist_ok=True)
+            _SLOTS_SEEN.append(slot)
+            for leftover in ("result.json", "result.json.tmp"):
+                try:
+                    (scratch / leftover).unlink()
+                except OSError:
+                    pass
+        else:
+            scratch = Path(tempfile.mkdtemp(prefix="sup_", dir=str(self.tmp)))
         self._say("running {}".format(tool))
-        scratch = Path(tempfile.mkdtemp(prefix="sup_", dir=str(self.tmp)))
         # A callee declares `output_dir` as required, and a caller does not name one: where a supervised
         # tool writes is the supervisor's, as on the server. A caller that does name one is obeyed.
-        params.setdefault("output_dir", scratch / "out")
+        params.setdefault("output_dir", scratch / ("output" if slot is not None else "out"))
         params_file, result_file = scratch / "params.json", scratch / "result.json"
         params_file.write_text(json.dumps(_jsonable(params)), encoding="utf-8")
 
         environment = dict(os.environ, **{SUPERVISOR_CHAIN_VARIABLE: ",".join(self._chain)})
+        # Only the entries addressed to this callee, its own name stripped; and
+        # nothing at all when there are none, because the environment is a copy
+        # of this process's and the callee would answer to names that mean
+        # something else in its parent.
+        inside = stops_inside(self._stops, tool)
+        if inside:
+            environment[STOPS_VARIABLE] = json.dumps(sorted(inside))
+        else:
+            environment.pop(STOPS_VARIABLE, None)
+        if slot is not None:
+            environment[PAUSE_DIR_VARIABLE] = str(scratch)
+            if stale:
+                # Recomputed from scratch: the callee must not replay what it
+                # recorded for an input that has since changed.
+                environment.pop(RESUME_VARIABLE, None)
+        else:
+            environment.pop(PAUSE_DIR_VARIABLE, None)
         stop_relay = None
         if os.environ.get(PROGRESS_VARIABLE):
             # A file of the callee's own, relayed onto ours folded into its span:
@@ -542,6 +775,12 @@ class LocalSupervisor:
         result = None
         if result_file.is_file():
             result = json.loads(result_file.read_text(encoding="utf-8"))
+        if result is not None and result.get("kind") == QUALITY_CONTROL_KIND:
+            # A child that STOPPED exits 0 and writes a result like any other. It
+            # is re-raised, re-qualified with the callee's name, so the stop
+            # unwinds every level: only the ROOT ends up paused, and its
+            # `stopped_after` is a path the caller can arm again verbatim.
+            raise QualityControlStop(stop_path(tool, result.get(STOPPED_AFTER_KEY) or ""))
         if result is not None and result.get("kind") == "error":
             # The callee's own class name and message, so the level above (and
             # the clinician at the top) reads WHY, not that something below failed.
@@ -552,9 +791,90 @@ class LocalSupervisor:
             raise ToolFailed(
                 "{} failed (exit {}). Its error is above.".format(tool, completed.returncode)
             )
-        if result["kind"] == "path":
-            return Path(result["value"])
-        return {key: Path(value) for key, value in result["value"].items()}
+        produced = _restored(result)
+        if slot is not None:
+            self._remember(scratch, tool, result)
+            # AFTER the child has finished: it has written everything it will
+            # write and nothing has consumed it yet, which is the whole point
+            # of stopping here.
+            if tool in self._stops:
+                raise QualityControlStop(tool)
+        return produced
+
+    def declareQualityControl(self, name, kind="view"):
+        """Offer the caller a place to stop, here, and stop if they asked.
+
+        `kind` is declarative (what a reader may do at this point) and read by
+        describe.py, never here. Returns False and costs nothing when nothing was
+        armed; it never returns True, because an armed name raises.
+        """
+        if name in self._stops:
+            raise QualityControlStop(name)
+        return False
+
+    def _memo(self, slot, tool):
+        """What this slot produced last time, or None to run it for real.
+
+        Only on a resume, and only when the chain asks for the SAME tool at the
+        SAME position: a correction can change an earlier decision, and a chain
+        that diverged must not be handed a neighbour's answer.
+        """
+        if not self._resuming or self._diverged:
+            return None
+        try:
+            remembered = json.loads(
+                (self._keep / SUP_DIRNAME / slot / MEMO_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._diverged = True
+            return None
+        if remembered.get("tool") != tool:
+            self._diverged = True
+            return None
+        return remembered
+
+    def _remember(self, scratch, tool, result):
+        try:
+            (scratch / MEMO_FILE).write_text(
+                json.dumps({"tool": tool, "result": result}), encoding="utf-8")
+        except (OSError, TypeError) as error:
+            # Costs the resume of this call, not the run.
+            self._say("could not record {}: {}".format(tool, error))
+
+    def _substitute(self, slot):
+        """Lay what the reader corrected OVER what the step produced, file by file.
+
+        Laid over and not swapped in, so a client sends only what changed; a file
+        it does not send is left as the step wrote it.
+        """
+        staged = self._keep / RESUME_DIRNAME / slot
+        if not staged.is_dir():
+            return False
+        produced = self._keep / SUP_DIRNAME / slot / "output"
+        replaced = False
+        for source in sorted(staged.rglob("*")):
+            if source.is_file():
+                target = produced / source.relative_to(staged)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(source), str(target))
+                replaced = True
+        shutil.rmtree(str(staged), ignore_errors=True)
+        if replaced:
+            self._forget_after(slot)
+        return replaced
+
+    def _forget_after(self, slot):
+        """Drop every call of this level numbered after `slot`, memo and files.
+
+        They were computed from what the reader has just changed, and a later
+        resume must not read them back -- not in this attempt, which latches
+        `_diverged`, and not in one that comes after a pause in between.
+        """
+        here = int(slot.partition("_")[0])
+        root = self._keep / SUP_DIRNAME
+        for candidate in sorted(root.iterdir()) if root.is_dir() else ():
+            number = candidate.name.partition("_")[0]
+            if number.isdigit() and int(number) > here:
+                shutil.rmtree(str(candidate), ignore_errors=True)
 
     def progress(self, fraction, message):
         # To the file first, because that is where the SERVER's supervisor
@@ -605,6 +925,27 @@ def call(name, params, depth):
     if takes_data_root(run) and os.environ.get(DATA_DIR_VARIABLE):
         arguments[describe.DATA_ROOT] = Path(os.environ[DATA_DIR_VARIABLE]).resolve()
 
+    # Taken out before the tool sees it (it is not among the tool's hints): no
+    # tool declares `stop_after`, it is published for anything that can stop.
+    stops = wanted_steps(params.get(STOP_AFTER_ARGUMENT))
+    stops = set() if stops is _ALL_STEPS else set(stops)
+    # A nested level is armed by its parent, never by its parameters.
+    stops |= inherited_stops()
+    keep = os.environ.get(PAUSE_DIR_VARIABLE) or None
+    if stops and keep is None:
+        raise ValueError(
+            "A run can only be asked to stop where {} says it keeps its steps; "
+            "none was set.".format(PAUSE_DIR_VARIABLE))
+    if keep and os.environ.get(RESUME_VARIABLE) and depth == 0:
+        # The checkpoint this run stands on is the one it was told to carry on
+        # past: only THAT one is disarmed, so a second one still stops it. The
+        # root alone keeps this record: a callee is handed only the stops its
+        # parent left armed, and a record of its own would disarm a checkpoint
+        # the reader went BACK to.
+        stops.difference_update(passed_stops(keep))
+    _SLOTS_SEEN[:] = []
+    _ROOT_OUTPUT[:] = [str(arguments["output_dir"])] if arguments.get("output_dir") else []
+
     if not takes_supervisor(run):
         return run(**arguments)
 
@@ -618,7 +959,8 @@ def call(name, params, depth):
     try:
         above = [item for item in os.environ.get(SUPERVISOR_CHAIN_VARIABLE, "").split(",") if item]
         arguments["sup"] = LocalSupervisor(
-            out=output_dir, tmp=scratch, depth=depth, chain=above + [name]
+            out=output_dir, tmp=scratch, depth=depth, chain=above + [name],
+            stops=stops, keep=keep,
         )
         return run(**arguments)
     finally:
@@ -692,6 +1034,21 @@ def main(argv=None):
     stop_watching = watch_progress()
     try:
         result = call(name, params, known.depth)
+    except QualityControlStop as stop:
+        # Not a failure: the run did what it was told. The result says so, and
+        # names the steps that ran, so a client can show them to a reader.
+        sys.stderr.write("stopped after {}\n".format(stop.name))
+        keep = os.environ.get(PAUSE_DIR_VARIABLE)
+        if keep:
+            record_stop(keep, stop.name)
+        if known.result_file:
+            write_result(known.result_file, {
+                "kind": QUALITY_CONTROL_KIND,
+                STOPPED_AFTER_KEY: stop.name,
+                "produced": list(_SLOTS_SEEN),
+                "output_dir": _ROOT_OUTPUT[0] if _ROOT_OUTPUT else None,
+            })
+        return 0
     except Exception as error:  # noqa: BLE001 -- reported, never swallowed
         traceback.print_exc()
         return fail(error, 1)
@@ -755,6 +1112,8 @@ class Job:
         self.process = process
         self._log_handle = log_handle
         self._read_events = 0
+        # Set by `start()` when the run keeps its steps: a stop reports it.
+        self._pause_dir = None
 
     @property
     def params_file(self):
@@ -818,9 +1177,12 @@ class Job:
             error = failure_class(payload.get("type", "ToolFailed"))(payload.get("message", ""))
             error.tool = self.tool
             raise error
-        if payload["kind"] == "path":
-            return Path(payload["value"])
-        return {key: Path(value) for key, value in payload["value"].items()}
+        if payload.get("kind") == QUALITY_CONTROL_KIND:
+            raise ToolStopped(
+                payload.get(STOPPED_AFTER_KEY) or "", payload.get("produced") or (),
+                self._pause_dir,
+                payload.get("output_dir"))
+        return _restored(payload)
 
     def cancel(self, grace=CANCEL_GRACE_SECONDS):
         """Stop the run and EVERY process below it: nested tools included.
@@ -947,6 +1309,7 @@ def start(tool, params, job_dir, env=None, data_dir=None):
         log_handle.close()
         raise
     job._log_handle = log_handle
+    job._pause_dir = environment.get(PAUSE_DIR_VARIABLE)
     return job
 
 
