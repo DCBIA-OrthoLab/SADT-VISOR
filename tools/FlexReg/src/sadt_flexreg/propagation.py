@@ -22,7 +22,10 @@ def vertex_graph(F, n_points):
     F = np.asarray(F, dtype=np.int64).reshape(-1, 3)
     edges = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
     edges = np.concatenate([edges, edges[:, ::-1]])
-    edges = np.unique(edges, axis=0)
+    # One int64 per (from, to) pair: np.unique on 1-D sorts the same pairs in
+    # the same order as axis=0, several times faster.
+    keys = np.unique(edges[:, 0] * np.int64(n_points) + edges[:, 1])
+    edges = np.stack([keys // n_points, keys % n_points], axis=1)
     offsets = np.searchsorted(edges[:, 0], np.arange(n_points + 1))
     return offsets, edges[:, 1]
 

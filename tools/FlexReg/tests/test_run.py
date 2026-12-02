@@ -536,6 +536,39 @@ def test_the_propagation_needs_no_torch():
     assert "torch" not in sys.modules
 
 
+def test_a_real_run_never_imports_torch(tmp_path):
+    """A fresh interpreter draws a patch and registers it: torch stays out.
+
+    In-process, another test may already have imported it; and an import deep
+    in the registration would not show at package import.
+    """
+    import subprocess
+    import sys
+
+    fixed = tmp_path / "fixed.vtk"
+    moving = tmp_path / "moving.vtk"
+    for path in (fixed, moving):
+        _grid(path)
+    script = (
+        "import sys, json\n"
+        "import sadt_flexreg\n"
+        "corners = [(5, 5), (15, 5), (15, 15), (5, 15)]\n"
+        "curve = json.dumps([[-x, -y, 0.0] for x, y in corners])\n"
+        "out = sys.argv[3]\n"
+        "sadt_flexreg.run(surfaces=sys.argv[1], output_dir=out + '/a', mode='Curve',\n"
+        "                 curve=curve, middle_point='-10,-10,0')\n"
+        "sadt_flexreg.run(surfaces=sys.argv[2], output_dir=out + '/b', mode='Curve',\n"
+        "                 curve=curve, middle_point='-10,-10,0')\n"
+        "sadt_flexreg.run(surfaces=out + '/b/moving_Reg.vtk', output_dir=out + '/c',\n"
+        "                 mode='Register', reference=out + '/a/fixed_Reg.vtk')\n"
+        "assert not [m for m in sys.modules if m == 'torch' or m.startswith('torch.')], 'torch imported'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(fixed), str(moving), str(tmp_path / "o")],
+        capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
 def test_the_fill_stops_at_the_outline():
     """A strip of six vertices, the outline on the fourth: the seed's side fills,
     the far side stays empty, the outline stays labelled."""
@@ -670,3 +703,105 @@ def test_a_drawn_curve_fills_its_inside_and_nothing_outside(tmp_path):
     outside = (x < 3.5) | (x > 16.5) | (y < 3.5) | (y > 16.5)
     assert labels[inside].min() == 1
     assert labels[outside].max() == 0
+
+
+def _curve_run(tmp_path, curve, middle, **extra):
+    source = _grid(tmp_path / "grid.vtk")
+    return sadt_flexreg.run(surfaces=source, output_dir=tmp_path / "out", mode="Curve",
+                            curve=json.dumps(curve), middle_point=middle, **extra)
+
+
+def test_a_sparse_curve_given_by_its_corners_fills_only_its_inside(tmp_path):
+    """24 mm sides, four points: the outline is sampled by distance, not by fifths."""
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    surface = pipeline.read_surface(_grid(tmp_path / "grid.vtk", side=41))
+    points = vtk_to_numpy(surface.GetPoints().GetData())
+    corners = [(8, 8), (32, 8), (32, 32), (8, 32)]
+    pipeline.draw_patch(surface, [[-x, -y, 0.0] for x, y in corners], [-20.0, -20.0, 0.0], 1)
+
+    labels = vtk_to_numpy(surface.GetPointData().GetArray("Butterfly1"))
+    x, y = -points[:, 0], -points[:, 1]
+    assert labels[(x > 9.5) & (x < 30.5) & (y > 9.5) & (y < 30.5)].min() == 1
+    assert labels[(x < 6.5) | (x > 33.5) | (y < 6.5) | (y > 33.5)].max() == 0
+
+
+def test_a_middle_point_outside_the_curve_is_refused(tmp_path):
+    corners = [(5, 5), (15, 5), (15, 15), (5, 15)]
+    with pytest.raises(ToolInputError, match="not closed"):
+        _curve_run(tmp_path, [[-x, -y, 0.0] for x, y in corners], "-18,-18,0")
+
+
+def test_a_curve_of_too_many_points_is_refused(tmp_path):
+    with pytest.raises(ToolInputError, match="2000"):
+        sadt_flexreg.run(surfaces=tmp_path / "absent", output_dir=tmp_path / "out",
+                         mode="Curve", curve=json.dumps([[0, 0, 0]] * 2001),
+                         middle_point="0,0,0")
+
+
+@pytest.mark.parametrize("curve, middle", [
+    ("[[0, 0, 0], [1, 0, 0], [0, NaN, 0]]", "0,0,0"),
+    ("[[0, 0, 0], [1, 0, Infinity], [0, 1, 0]]", "0,0,0"),
+    ("[[0, 0, 0], [1, 0, 0], [0, 1, 0]]", "nan,0,0"),
+    ("[[0, 0, 0], [1, 0, 0], [0, 1, 0]]", "0,inf,0"),
+])
+def test_a_non_finite_curve_or_middle_point_is_refused(tmp_path, curve, middle):
+    with pytest.raises(ToolInputError, match="finite"):
+        sadt_flexreg.run(surfaces=tmp_path / "absent", output_dir=tmp_path / "out",
+                         mode="Curve", curve=curve, middle_point=middle)
+
+
+@pytest.mark.parametrize("suffix", ["../x", "a/b", "a\\b", "..", "_..x", ""])
+def test_an_output_suffix_that_leaves_the_output_folder_is_refused(tmp_path, suffix):
+    with pytest.raises(ToolInputError, match="output_suffix"):
+        sadt_flexreg.run(surfaces=tmp_path / "absent", output_dir=tmp_path / "out",
+                         mode="Patch", output_suffix=suffix)
+
+
+def test_also_move_with_a_folder_of_surfaces_is_refused(tmp_path):
+    for name in ("a", "b"):
+        _write_surface(tmp_path / "in" / (name + ".vtk"))
+    lower = _write_surface(tmp_path / "lower.vtk")
+    reference = pipeline.read_surface(_write_surface(tmp_path / "ref.vtk"))
+    array = numpy_to_vtk(np.ones(4, dtype=np.int32), deep=True)
+    array.SetName(pipeline.BUTTERFLY_ARRAY)
+    reference.GetPointData().AddArray(array)
+    pipeline.write_surface(reference, str(tmp_path / "ref.vtk"))
+    with pytest.raises(ToolInputError, match="also_move"):
+        sadt_flexreg.run(surfaces=tmp_path / "in", output_dir=tmp_path / "out",
+                         mode="Register", reference=tmp_path / "ref.vtk",
+                         also_move=lower)
+
+
+def test_the_union_takes_every_patch_present_whatever_the_gaps(tmp_path):
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    surface = pipeline.read_surface(_write_surface(tmp_path / "in.vtk"))
+
+    def add(name, values):
+        array = numpy_to_vtk(np.array(values, dtype=np.int32), deep=True)
+        array.SetName(name)
+        surface.GetPointData().AddArray(array)
+
+    # No Butterfly1 at all: the union is still rebuilt, and a stale one replaced.
+    add("Butterfly", [1, 1, 1, 1])
+    add("Butterfly3", [0, 0, 1, 0])
+    pipeline.merge_patches(surface)
+    union = vtk_to_numpy(surface.GetPointData().GetArray("Butterfly"))
+    assert union.tolist() == [0, 0, 1, 0]
+
+    # Butterfly1 present, Butterfly2 missing: Butterfly3 still counts.
+    add("Butterfly1", [1, 0, 0, 0])
+    pipeline.merge_patches(surface)
+    union = vtk_to_numpy(surface.GetPointData().GetArray("Butterfly"))
+    assert union.tolist() == [1, 0, 1, 0]
+
+
+def test_a_curve_too_long_or_too_large_is_refused():
+    from sadt_flexreg import _parse_curve, MAX_CURVE_CHARS
+    from sadt_flexreg.errors import ToolInputError
+    huge = json.dumps([[0.0, 0.0, 0.0], [600.0, 0.0, 0.0], [0.0, 600.0, 0.0]])
+    with pytest.raises(ToolInputError, match="mm long"):
+        _parse_curve(huge, "1,1,0")
+    with pytest.raises(ToolInputError, match="characters long"):
+        _parse_curve(" " * (MAX_CURVE_CHARS + 1), "1,1,0")
