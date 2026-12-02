@@ -239,7 +239,6 @@ def register(source, target, patch_array):
     patches in millimetres, or None when the engine did not report one.
     """
     import numpy as np
-    import vtk
 
     from .ICP import ICP, vtkICP
     from .vtkSegTeeth import NoSegmentationSurf, ToothNoExist, vtkMeshTeeth
@@ -259,19 +258,45 @@ def register(source, target, patch_array):
                 patch_array, str(unusable).strip())
         ) from unusable
     matrix = np.asarray(result["matrix"])
+    return apply_matrix(source, matrix), matrix, result.get("residual")
+
+
+def apply_matrix(surface, matrix):
+    """`surface` moved by the 4x4 `matrix`, as a new polydata.
+
+    The registration's own output, and what moves a second surface by the same
+    transform: the lower arch scanned in occlusion with the registered upper.
+    """
+    import vtk
 
     vtk_matrix = vtk.vtkMatrix4x4()
     for row in range(4):
         for column in range(4):
-            vtk_matrix.SetElement(row, column, matrix[row, column])
+            vtk_matrix.SetElement(row, column, float(matrix[row][column]))
 
     transform = vtk.vtkTransform()
     transform.SetMatrix(vtk_matrix)
     applied = vtk.vtkTransformPolyDataFilter()
-    applied.SetInputData(source)
+    applied.SetInputData(surface)
     applied.SetTransform(transform)
     applied.Update()
-    return applied.GetOutput(), matrix, result.get("residual")
+    return applied.GetOutput()
+
+
+def draw_patch(surface, outline, middle, index):
+    """Add a `Butterfly<index>` array filling the closed curve `outline`, in place.
+
+    The curve's vertices are marked, then the label is propagated over the mesh
+    from the vertex nearest `middle` until it meets them: upstream's `curve`
+    type, with the points in RAS as the surface is held here.
+    """
+    import numpy as np
+
+    from .draw import drawPatch
+
+    drawPatch([np.asarray(point, dtype=np.float32) for point in outline],
+              surface, np.asarray(middle, dtype=np.float32), index)
+    return surface
 
 
 def write_transform(matrix, path):

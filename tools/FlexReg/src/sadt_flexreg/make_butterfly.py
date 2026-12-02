@@ -1,10 +1,28 @@
 import numpy as np
-import torch
 import vtk
 from vtk.util.numpy_support import vtk_to_numpy, numpy_to_vtk
 from .orientation import orientation
 from .util import vtkMeanTeeth, ToothNoExist
 from .propagation import Dilation
+
+
+def within(samples, points, radius, chunk=256):
+    """Indices of `points` closer than `radius` to any of `samples`, sorted.
+
+    Upstream's `torch.cdist(samples, points) < radius`, in float32 as there,
+    walked a few samples at a time: a curve of a thousand samples against a
+    300k-point arch is 1.2 GB as one matrix.
+    """
+    samples = np.asarray(samples, dtype=np.float32)
+    points = np.asarray(points, dtype=np.float32)
+    hit = np.zeros(len(points), dtype=bool)
+    squared = np.float32(radius) ** 2
+    for start in range(0, len(samples), chunk):
+        block = samples[start:start + chunk]
+        d2 = (np.sum(block ** 2, axis=1)[:, None] - 2 * block @ points.T
+              + np.sum(points ** 2, axis=1)[None, :])
+        hit |= np.any(d2 < squared, axis=0)
+    return np.flatnonzero(hit)
 
 
 import logging
@@ -85,8 +103,8 @@ def butterflyPatch(surf,
     ratio_posterior_left = (1 - ratio_posterior_left)/2
     ratio_posterior_right = (1 - ratio_posterior_right)/2
 
-    V = torch.tensor(vtk_to_numpy(surf_tmp.GetPoints().GetData())).to(torch.float32)
-    F = torch.tensor(vtk_to_numpy(surf_tmp.GetPolys().GetData()).reshape(-1, 4)[:,1:]).to(torch.int64)
+    V = vtk_to_numpy(surf_tmp.GetPoints().GetData()).astype(np.float32)
+    F = vtk_to_numpy(surf_tmp.GetPolys().GetData()).reshape(-1, 4)[:,1:].astype(np.int64)
 
     # Same vector on the four centroids : each landmark is an affine
     # combination of two of them with weights summing to 1, so the shift comes
@@ -111,16 +129,11 @@ def butterflyPatch(surf,
     #rectangle limit
     t = np.arange(0,1,0.01)
     haut_seg = Segment2D(landmark_anterior_left,landmark_anterior_right)
-    haut_seg = torch.tensor(haut_seg(t)).t().to(torch.float32)
-    
-    dis = torch.cdist(haut_seg,V[:,:2])
-    arg_haut_seg = torch.unique(torch.argwhere(dis < radius).squeeze()[:,1])
+    arg_haut_seg = within(haut_seg(t).T, V[:,:2], radius)
 
 
     bas_seg = Segment2D(landmark_posterior_left,landmark_posterior_right)
-    bas_seg = torch.tensor(bas_seg(t)).t().to(torch.float32)
-    dis = torch.cdist(bas_seg,V[:,:2])
-    arg_bas_seg = torch.unique(torch.argwhere(dis < radius).squeeze()[:,1])
+    arg_bas_seg = within(bas_seg(t).T, V[:,:2], radius)
 
     def compute_bezier_patch(start, middle, end, V, radius):
         bezier = Bezier_bled(start[:2], middle[:2], end[:2], 0.01)
@@ -133,25 +146,23 @@ def butterflyPatch(surf,
         bezier_proj = np.outer(proj, v_unit) + start[:2]
         sym = 2 * bezier_proj - bezier
         
-        dist = torch.cdist(torch.tensor(sym, dtype=torch.float32), V[:,:2])
-        return torch.argwhere(dist < radius)[:, 1]
+        return within(sym, V[:,:2], radius)
 
     arg_bezier_right = compute_bezier_patch(landmark_posterior_right, landmark_middle_posterior, landmark_anterior_right, V, radius)
     arg_bezier_left = compute_bezier_patch(landmark_posterior_left, landmark_middle_posterior, landmark_anterior_left, V, radius)
 
-    V_label = torch.zeros((V.shape[0]))
+    V_label = np.zeros((V.shape[0]), dtype=np.float32)
     V_label[arg_haut_seg] = 1
     V_label[arg_bas_seg] = 1
     V_label[arg_bezier_right] = 1
     V_label[arg_bezier_left] = 1
 
-    dist = torch.cdist(torch.tensor(middle[:2]).unsqueeze(0),V[:,:2]).squeeze()
-    middle_arg = torch.argmin(dist)
+    middle_arg = int(np.argmin(np.sum((V[:,:2] - np.asarray(middle[:2], dtype=np.float32)) ** 2, axis=1)))
     V_label = Dilation(middle_arg,F,V_label,surf_tmp)
 
 
 
-    V_labels_prediction = numpy_to_vtk(V_label.cpu().numpy())
+    V_labels_prediction = numpy_to_vtk(V_label, deep=True)
     V_labels_prediction.SetName(f'Butterfly{index}')
 
 

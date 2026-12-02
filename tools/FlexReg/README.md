@@ -12,20 +12,22 @@ SlicerAutomatedDentalTools.
 
 | upstream `type` | here | |
 |---|---|---|
-| `butterfly` | `mode="Patch"` | needs a GPU |
-| `icp` | `mode="Register"`, `patch="Palate (butterfly)"` | |
+| `butterfly` | `mode="Patch"` | `patch_index` picks `Butterfly<n>` |
+| `icp` | `mode="Register"`, `patch="Palate (butterfly)"` | `also_move` carries the opposing arch |
 | `icp_mgl` | `mode="Register"`, `patch="Mucogingival line"` | |
-| `curve` | not ported | its input is a polyline drawn in the 3D view |
-| `delete` | not ported | array bookkeeping, no computation |
+| `curve` | `mode="Curve"` | the outline drawn in Slicer, as `curve` and `middle_point` |
+| `delete` | not ported | array bookkeeping, done in the Slicer panel |
 
-The two that stayed behind are not oversights. `curve` takes the stroke itself,
-so there is no form of it without a Slicer scene, and a mesh crossing the
-network per stroke is slower than the local pass it replaces. `delete` renames
-`Butterfly<n+1>` down over `Butterfly<n>`; a round trip costs more than doing it.
+`delete` renames `Butterfly<n+1>` down over `Butterfly<n>` and rebuilds the
+union: no computation, so the Slicer panel does it itself.
 
-The GPU is not optional for the patch: upstream's propagation calls `.cuda()`
-with no availability test and no device argument, which is why the module ships
-191 lines of `install_pytorch.py`. Running it server-side is the point.
+No GPU and no torch. Upstream's propagation called `.cuda()` with no
+availability test, which is why the module shipped 191 lines of
+`install_pytorch.py`. What it computes is a flood fill on the mesh's vertex
+graph; `propagation.py` does it in numpy, on the CPU, and labels the same
+vertices as the torch version (checked on the test arches, butterfly and curve,
+0 vertices of 116 019 differing). The tool therefore runs on macOS as it does on
+Linux.
 
 ## Coordinates
 

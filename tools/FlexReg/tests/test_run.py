@@ -1,8 +1,7 @@
 """FlexReg's unit tests: no GPU, no weights, no network.
 
-The patch itself needs a CUDA device (upstream's propagation calls `.cuda()`
-unconditionally), so building one is marked `gpu` and skipped in CI. Everything
-around it -- reading, the coordinate convention, discovery, the argument rules,
+The patch is built in numpy on the CPU, so it runs here too. Everything --
+reading, the coordinate convention, discovery, the argument rules, the patch,
 the report -- runs for real against synthetic surfaces.
 """
 
@@ -529,32 +528,145 @@ def test_a_large_residual_is_a_warning(tmp_path, caplog, monkeypatch):
                for m in warnings), warnings
 
 
-def test_no_cuda_device_is_a_deployment_fault(monkeypatch):
-    """Upstream called `.cuda()` unconditionally; on a CPU-only server that
-    surfaced as a torch error from deep inside the dilation."""
-    import torch
-    from sadt_flexreg import propagation
-    from sadt_flexreg.errors import ToolUnavailableError
+def test_the_propagation_needs_no_torch():
+    """The patch is built on any machine, a Mac included: no torch, no GPU."""
+    import sys
+    from sadt_flexreg import draw, make_butterfly, propagation  # noqa: F401
 
-    propagation.gpu.cache_clear()
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
-    try:
-        with pytest.raises(ToolUnavailableError, match="needs a GPU"):
-            propagation.Dilation(0, None, None, None)
-    finally:
-        propagation.gpu.cache_clear()
+    assert "torch" not in sys.modules
 
 
-def test_a_mac_propagates_on_metal(monkeypatch):
-    """No CUDA card but Metal present: the patch runs on mps, not refused."""
-    import torch
-    from sadt_flexreg import propagation
+def test_the_fill_stops_at_the_outline():
+    """A strip of six vertices, the outline on the fourth: the seed's side fills,
+    the far side stays empty, the outline stays labelled."""
+    import numpy as np
+    from sadt_flexreg.propagation import Dilation
 
-    propagation.gpu.cache_clear()
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
-    try:
-        assert propagation.gpu() == torch.device("mps")
-    finally:
-        propagation.gpu.cache_clear()
+    # 0-1-2-3-4-5 as a ribbon of triangles over two rows (top i, bottom i+6).
+    F = []
+    for i in range(5):
+        F += [[i, i + 1, i + 6], [i + 1, i + 7, i + 6]]
+    texture = np.zeros(12, dtype=np.float32)
+    texture[[3, 9]] = 1
+    labels = Dilation(0, np.array(F), texture)
+    assert labels[[0, 1, 2, 3, 6, 7, 8, 9]].min() == 1
+    assert labels[[4, 5, 10, 11]].max() == 0
+
+
+# ---------------------------------------------------------------------------
+# What the Slicer panel needs to match upstream's module: an index per patch,
+# the patch drawn as a curve, and the opposing arch moved with the registered one
+
+
+def test_a_patch_index_below_one_is_refused(tmp_path):
+    with pytest.raises(ToolInputError, match="patch_index"):
+        sadt_flexreg.run(surfaces=tmp_path / "absent", output_dir=tmp_path / "out",
+                         mode="Patch", patch_index=0)
+
+
+@pytest.mark.parametrize("curve, middle, says", [
+    ("", "0,0,0", "three"),
+    ("[[0, 0, 0], [1, 0, 0]]", "0,0,0", "three"),
+    ("not json", "0,0,0", "JSON"),
+    ("[[0, 0, 0], [1, 0, 0], [0, 1, 0]]", "", "middle_point"),
+    ("[[0, 0, 0], [1, 0, 0], [0, 1]]", "0,0,0", "three"),
+])
+def test_a_curve_that_cannot_close_a_patch_is_refused_before_anything_is_read(
+        tmp_path, curve, middle, says):
+    with pytest.raises(ToolInputError, match=says):
+        sadt_flexreg.run(surfaces=tmp_path / "absent", output_dir=tmp_path / "out",
+                         mode="Curve", curve=curve, middle_point=middle)
+
+
+def test_also_move_is_refused_when_nothing_is_registered(tmp_path):
+    with pytest.raises(ToolInputError, match="also_move"):
+        sadt_flexreg.run(surfaces=tmp_path / "absent", output_dir=tmp_path / "out",
+                         mode="Patch", also_move=tmp_path / "lower.vtk")
+
+
+def test_apply_matrix_moves_every_point(tmp_path):
+    surface = pipeline.read_surface(_write_surface(tmp_path / "in.vtk"))
+    matrix = np.eye(4)
+    matrix[:3, 3] = (1.0, 2.0, 3.0)
+
+    moved = pipeline.apply_matrix(surface, matrix)
+
+    from vtk.util.numpy_support import vtk_to_numpy
+    before = vtk_to_numpy(surface.GetPoints().GetData())
+    after = vtk_to_numpy(moved.GetPoints().GetData())
+    assert after - before == pytest.approx(np.tile((1.0, 2.0, 3.0), (len(before), 1)))
+
+
+def test_the_opposing_arch_is_moved_by_the_registration_transform(tmp_path, monkeypatch):
+    """Upstream's `lower_arch`: the same matrix, the same suffix, the same folder."""
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    def labelled(path):
+        written = _write_surface(path)
+        surface = pipeline.read_surface(written)
+        array = numpy_to_vtk(np.ones(4, dtype=np.int32), deep=True)
+        array.SetName(pipeline.BUTTERFLY_ARRAY)
+        surface.GetPointData().AddArray(array)
+        pipeline.write_surface(surface, written)
+        return written
+
+    moving = labelled(tmp_path / "T2_U.vtk")
+    fixed = labelled(tmp_path / "T1_U.vtk")
+    lower = _write_surface(tmp_path / "T2_L.vtk")
+
+    shift = np.eye(4)
+    shift[:3, 3] = (5.0, 0.0, 0.0)
+    monkeypatch.setattr(sadt_flexreg, "register",
+                        lambda source, target, patch: (pipeline.apply_matrix(source, shift),
+                                                       shift, 0.0))
+
+    out = sadt_flexreg.run(surfaces=moving, output_dir=tmp_path / "out", mode="Register",
+                           reference=fixed, also_move=lower, output_suffix="_Reg")
+
+    moved = out / "T2_L_Reg.vtk"
+    assert moved.is_file()
+    original = vtk_to_numpy(pipeline.read_surface(lower).GetPoints().GetData())
+    result = vtk_to_numpy(pipeline.read_surface(str(moved)).GetPoints().GetData())
+    # Both read back in RAS, where the shift was applied.
+    assert result - original == pytest.approx(np.tile((5.0, 0.0, 0.0), (4, 1)))
+    report = json.loads((out / "FlexReg_report.json").read_text())
+    assert report["surfaces"]["T2_U.vtk"]["also_moved"].endswith("T2_L_Reg.vtk")
+
+
+def _grid(path, side=21, spacing=1.0):
+    """A flat square mesh, `side` points a row, triangulated."""
+    import vtk
+
+    plane = vtk.vtkPlaneSource()
+    plane.SetOrigin(0, 0, 0)
+    plane.SetPoint1((side - 1) * spacing, 0, 0)
+    plane.SetPoint2(0, (side - 1) * spacing, 0)
+    plane.SetResolution(side - 1, side - 1)
+    triangles = vtk.vtkTriangleFilter()
+    triangles.SetInputConnection(plane.GetOutputPort())
+    triangles.Update()
+    writer = vtk.vtkPolyDataWriter()
+    writer.SetFileName(str(path))
+    writer.SetInputData(triangles.GetOutput())
+    writer.Write()
+    return str(path)
+
+
+def test_a_drawn_curve_fills_its_inside_and_nothing_outside(tmp_path):
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    surface = pipeline.read_surface(_grid(tmp_path / "grid.vtk"))
+    points = vtk_to_numpy(surface.GetPoints().GetData())
+    # A square from 5 to 15 mm on a 0-20 mm sheet, in the frame the surface is
+    # held in (read_surface flips x and y).
+    corners = [(5, 5), (15, 5), (15, 15), (5, 15)]
+    outline = [[-x, -y, 0.0] for x, y in corners]
+
+    pipeline.draw_patch(surface, outline, [-10.0, -10.0, 0.0], 2)
+
+    labels = vtk_to_numpy(surface.GetPointData().GetArray("Butterfly2"))
+    x, y = -points[:, 0], -points[:, 1]
+    inside = (x > 6.5) & (x < 13.5) & (y > 6.5) & (y < 13.5)
+    outside = (x < 3.5) | (x > 16.5) | (y < 3.5) | (y > 16.5)
+    assert labels[inside].min() == 1
+    assert labels[outside].max() == 0
