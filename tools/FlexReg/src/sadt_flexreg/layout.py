@@ -103,4 +103,14 @@ LAYOUT = {
     "tooth_posterior_right": {"hidden": True},
     "tooth_posterior_left": {"hidden": True},
     "output_suffix": {"label": "Suffix", "section": OUTPUT},
+    # The opposing arch, moved by the transform the registration found.
+    "also_move": {
+        "label": "Also move (opposing arch)", "section": INPUT,
+        "visible_when": REGISTERING_ONLY,
+    },
+    # Driven by the Slicer panel's own widgets (the patch list, the curve drawn
+    # in the 3D view), never typed: a form has no way to produce them.
+    "patch_index": {"hidden": True},
+    "curve": {"hidden": True},
+    "middle_point": {"hidden": True},
 }

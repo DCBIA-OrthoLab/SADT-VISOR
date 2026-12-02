@@ -7,19 +7,15 @@ description = "Build a registration patch on an intraoral surface, and register 
 # source, or fails outright.
 requires-python = ">=3.11,<3.13"
 # Pinned to what the port was validated against. A tool's dependencies are a
-# scientific decision here: the patch propagation runs on the GPU through torch,
-# and bumping it means revalidating against reference output rather than reading
-# a green test run.
+# scientific decision here, and bumping one means revalidating against reference
+# output rather than reading a green test run.
+# No torch: the patch propagation is a breadth-first walk on the mesh, done in
+# numpy on the CPU (propagation.py). It matches the torch version vertex for
+# vertex, needs no GPU, and runs the same on macOS.
 dependencies = [
     "numpy==1.26.4",
     "vtk==9.3.1",
     "SimpleITK==2.4.0",
-    "torch==2.8.0",
-    # Not used directly: torch pulls it in. From 3.30 it installs a process-wide
-    # audit hook that raises on an os.fork while another thread is mid-fork with
-    # a lock held ("os.fork is unsafe while filelock is changing descriptor
-    # ownership"), which lost a structure in one AMASSS run in two. 3.29 has none.
-    "filelock<3.30",
 ]
 
 [dependency-groups]
@@ -35,25 +31,14 @@ packages = ["src/sadt_flexreg"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "gpu: needs a CUDA device. Skipped in CI (`-m 'not gpu'`); run it by hand and report the result in the PR.",
+    "gpu: kept for the CI's `-m 'not gpu'`; no FlexReg test needs a GPU any more.",
 ]
 
 [tool.sadt]
 tool = true
 name = "FlexReg"
 
-# The CUDA build, declared as an explicit source rather than an extra index.
-# `explicit` is load-bearing: without it uv looks for every package here, and a
-# `[tool.uv.sources]` entry only applies to a DECLARED dependency -- left
-# transitive it is ignored and torch arrives from PyPI built against a different
-# CUDA, which imports fine and dies on the first kernel.
-[[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
-explicit = true
-
 [tool.uv.sources]
-torch = { index = "pytorch-cu128", marker = "sys_platform != 'darwin'" }
 # Development only: lets this tool's tests run another tool through that tool's
 # own venv, as a subprocess, the way the server does.
 sadt-testkit = { path = "../../testkit", editable = true }

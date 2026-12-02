@@ -8,22 +8,18 @@ moved most.
 
 What upstream had that this does not, and why:
 
-- `curve` built a patch from a polyline drawn on the mesh in the 3D view. Its
-  input is the stroke itself, so there is no form of it that does not include a
-  Slicer scene; sending a mesh across the network per stroke is slower than the
-  local pass it replaces.
 - `delete` renamed `Butterfly<n+1>` down over `Butterfly<n>` and dropped the
   last. It is array bookkeeping with no computation in it, and a round trip to
-  a server costs more than doing it.
+  a server costs more than doing it. It stays in the Slicer module.
 
-Both stay in the Slicer module. What moved here is what needs a GPU or takes
-real time: the butterfly patch, and the registration.
+`curve` is here as the `Curve` mode: the stroke is drawn in the 3D view, but
+filling it is the same flood fill on the mesh as the butterfly patch's. The
+panel sends the points of the curve, not the mesh it was drawn on.
 
-The GPU is not optional for the patch (CUDA, or Metal on a Mac: see
-`propagation.gpu`). Upstream's propagation called `.cuda()`
-with no availability test and no device argument, which is why the module ships
-191 lines of `install_pytorch.py` to get torch into Slicer on a clinician's
-laptop. Running it here is the point: the server has the card.
+No GPU and no torch: upstream's propagation called `.cuda()` with no
+availability test, which is why the classic module shipped 191 lines of
+`install_pytorch.py`. What it computes is a flood fill on the mesh, now done in
+numpy (see `propagation`), vertex for vertex the same, on any machine.
 """
 
 import logging
@@ -40,7 +36,9 @@ from .pipeline import (
     BUTTERFLY_ARRAY,
     MUCOGINGIVAL_ARRAY,
     ToolInputError,
+    apply_matrix,
     build_butterfly,
+    draw_patch,
     merge_patches,
     read_surface,
     register,
@@ -51,6 +49,23 @@ from .pipeline import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_curve(curve, middle_point):
+    """The `Curve` mode's two inputs, read and checked before any surface is."""
+    try:
+        outline = [[float(value) for value in point] for point in json.loads(curve or "[]")]
+    except (TypeError, ValueError) as error:
+        raise ToolInputError("'curve' is not a JSON list of [x, y, z] points ({}).".format(error))
+    if len(outline) < 3 or any(len(point) != 3 for point in outline):
+        raise ToolInputError("'curve' needs at least three [x, y, z] points to close a patch.")
+    try:
+        middle = [float(value) for value in str(middle_point).split(",")]
+    except ValueError:
+        middle = []
+    if len(middle) != 3:
+        raise ToolInputError("'middle_point' is a point inside the curve, as \"x,y,z\".")
+    return outline, middle
 
 # Above this RMS closest-point distance, in mm, a registration is flagged. The
 # patch is chosen on tissue that does not move between timepoints, and an
@@ -66,7 +81,7 @@ RESIDUAL_WARNING_MM = 1.0
 def run(
     surfaces: Path,
     output_dir: Path,
-    mode: Literal["Patch", "Register", "Patch and register"] = "Patch and register",
+    mode: Literal["Patch", "Register", "Patch and register", "Curve"] = "Patch and register",
     patch: Literal["Palate (butterfly)", "Mucogingival line"] = "Palate (butterfly)",
     reference: Path = "",
     # ONE ROW PER CORNER, in the order a panel renders them: the tooth the
@@ -92,6 +107,18 @@ def run(
     # The whole patch, moved rigidly: left-right and antero-posterior, in mm.
     shift: tuple[float, float] = (0.0, 0.0),
     output_suffix: str = "_Reg",
+    # Which `Butterfly<n>` array a patch is written to. Upstream kept several
+    # patches on one mesh, one array each, and registered on their union: a
+    # second patch is index 2, and the first one stays.
+    patch_index: int = 1,
+    # The `Curve` mode: the closed curve drawn on the mesh, as a JSON list of
+    # [x, y, z] points, and the point inside it the fill starts from, as
+    # "x,y,z". Both in RAS, the frame Slicer shows the surface in.
+    curve: str = "",
+    middle_point: str = "",
+    # A second surface the registration's transform is applied to, unchanged:
+    # the lower arch, moved with the upper one it was scanned in occlusion with.
+    also_move: Path = "",
 ) -> Path:
     """Build a registration patch on intraoral surfaces, and register them.
 
@@ -99,7 +126,8 @@ def run(
         surfaces: One labelled intraoral surface (.vtk/.vtp/.stl), or a folder of
             them. A folder is one call rather than one call per patient.
         output_dir: Where the patched or registered surfaces are written.
-        mode: Build the patch, register on a patch already there, or both.
+        mode: Build the patch, register on a patch already there, both, or
+            fill a curve drawn in Slicer into a patch (`Curve`).
         patch: Which region the registration is computed on. The palate is built
             from the four teeth below; the mucogingival line has to be present in
             the mesh already.
@@ -116,6 +144,12 @@ def run(
         posterior_left: Where that corner sits.
         shift: Millimetres the whole patch moves, left-right then fore-aft.
         output_suffix: Appended to each written file's name.
+        patch_index: The patch built, as `Butterfly<patch_index>`; the others
+            on the surface are kept and merged with it.
+        curve: For `Curve`: the closed curve, a JSON list of [x, y, z] points.
+        middle_point: For `Curve`: a point inside the curve, as "x,y,z".
+        also_move: A surface moved by the same transform as the registered one
+            (the opposing arch), written beside it with the same suffix.
 
     Returns:
         The output directory: the written surfaces, their `.tfm` transforms, and
@@ -126,6 +160,18 @@ def run(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     registering = mode in ("Register", "Patch and register")
+    if patch_index < 1:
+        raise ToolInputError("'patch_index' starts at 1, got {}.".format(patch_index))
+    outline = middle = None
+    if mode == "Curve":
+        outline, middle = _parse_curve(curve, middle_point)
+    if str(also_move) and not registering:
+        raise ToolInputError(
+            "'also_move' is moved by a registration's transform: '{}' registers "
+            "nothing.".format(mode))
+    companion = None
+    if str(also_move):
+        companion = read_surface(str(also_move), argument="also_move")
     patch_array = BUTTERFLY_ARRAY if patch == "Palate (butterfly)" else MUCOGINGIVAL_ARRAY
 
     # Checked before a file is read: with no reference there is nothing to
@@ -181,7 +227,14 @@ def run(
 
             if mode in ("Patch", "Patch and register") and patch == "Palate (butterfly)":
                 step = "building the palate patch"
-                build_butterfly(surface, teeth, ratios, adjustments, 1, shift[0], shift[1])
+                build_butterfly(surface, teeth, ratios, adjustments, patch_index,
+                                shift[0], shift[1])
+                merge_patches(surface)
+                entry["patch"] = BUTTERFLY_ARRAY
+
+            if mode == "Curve":
+                step = "filling the drawn curve"
+                draw_patch(surface, outline, middle, patch_index)
                 merge_patches(surface)
                 entry["patch"] = BUTTERFLY_ARRAY
 
@@ -210,6 +263,13 @@ def run(
                 write_transform(matrix, str(transform_path))
                 entry["transform"] = str(transform_path)
                 produced.append(str(transform_path))
+                if companion is not None:
+                    step = "moving 'also_move'"
+                    moved = output_dir / (Path(str(also_move)).stem + output_suffix
+                                          + Path(str(also_move)).suffix)
+                    write_surface(apply_matrix(companion, matrix), str(moved))
+                    entry["also_moved"] = str(moved)
+                    produced.append(str(moved))
 
             step = "writing"
             write_surface(surface, str(written))
