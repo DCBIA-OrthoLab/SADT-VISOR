@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Literal
 
 import json
+import math
 
 from . import progress
 from .errors import ToolUnavailableError
@@ -51,20 +52,54 @@ from .pipeline import (
 logger = logging.getLogger(__name__)
 
 
+# A curve drawn by hand in Slicer is a few hundred points; the cost of the fill
+# grows with their number (8000 took 83 s on the server), so a request past this
+# is refused before any of it is converted.
+MAX_CURVE_POINTS = 2000
+# The text itself, bounded before it is parsed: 2000 points written with full
+# float precision stay far below this.
+MAX_CURVE_CHARS = 200_000
+# The outline is sampled every millimetre, so its length bounds the work as much
+# as its point count does. A whole arch is about 150 mm around; a patch drawn on
+# it is far shorter.
+MAX_CURVE_LENGTH_MM = 1000.0
+
+
 def _parse_curve(curve, middle_point):
     """The `Curve` mode's two inputs, read and checked before any surface is."""
+    if isinstance(curve, str) and len(curve) > MAX_CURVE_CHARS:
+        raise ToolInputError("'curve' is {} characters long, at most {} are accepted.".format(
+            len(curve), MAX_CURVE_CHARS))
     try:
-        outline = [[float(value) for value in point] for point in json.loads(curve or "[]")]
+        points = json.loads(curve or "[]")
+    except (TypeError, ValueError) as error:
+        raise ToolInputError("'curve' is not a JSON list of [x, y, z] points ({}).".format(error))
+    if not isinstance(points, list):
+        raise ToolInputError("'curve' is not a JSON list of [x, y, z] points.")
+    # Before any conversion: the length is what bounds the work below.
+    if len(points) > MAX_CURVE_POINTS:
+        raise ToolInputError("'curve' has {} points, at most {} are accepted.".format(
+            len(points), MAX_CURVE_POINTS))
+    try:
+        outline = [[float(value) for value in point] for point in points]
     except (TypeError, ValueError) as error:
         raise ToolInputError("'curve' is not a JSON list of [x, y, z] points ({}).".format(error))
     if len(outline) < 3 or any(len(point) != 3 for point in outline):
         raise ToolInputError("'curve' needs at least three [x, y, z] points to close a patch.")
+    if not all(math.isfinite(value) for point in outline for value in point):
+        raise ToolInputError("'curve' holds a value that is not a finite number.")
+    length = sum(math.dist(point, outline[i - 1]) for i, point in enumerate(outline))
+    if length > MAX_CURVE_LENGTH_MM:
+        raise ToolInputError("'curve' is {:.0f} mm long, at most {:.0f} mm are accepted.".format(
+            length, MAX_CURVE_LENGTH_MM))
     try:
         middle = [float(value) for value in str(middle_point).split(",")]
     except ValueError:
         middle = []
     if len(middle) != 3:
         raise ToolInputError("'middle_point' is a point inside the curve, as \"x,y,z\".")
+    if not all(math.isfinite(value) for value in middle):
+        raise ToolInputError("'middle_point' holds a value that is not a finite number.")
     return outline, middle
 
 # Above this RMS closest-point distance, in mm, a registration is flagged. The
@@ -162,6 +197,12 @@ def run(
     registering = mode in ("Register", "Patch and register")
     if patch_index < 1:
         raise ToolInputError("'patch_index' starts at 1, got {}.".format(patch_index))
+    # The suffix is joined to file names under output_dir: a separator or '..'
+    # would write outside it.
+    if not output_suffix or "/" in output_suffix or "\\" in output_suffix \
+            or ".." in output_suffix:
+        raise ToolInputError(
+            "'output_suffix' must be a non-empty name fragment, with no '/', '\\' or '..'.")
     outline = middle = None
     if mode == "Curve":
         outline, middle = _parse_curve(curve, middle_point)
@@ -211,6 +252,12 @@ def run(
 
     found = surfaces_in(str(root))
     total = len(found)
+    # One companion with one output name: with several surfaces each would
+    # rewrite it and only the last transform would be kept.
+    if companion is not None and total > 1:
+        raise ToolInputError(
+            "'also_move' is one surface moved by one transform: it cannot go with "
+            "{} surfaces. Run the surfaces one at a time.".format(total))
     failures = []
     for index, path in enumerate(found, start=1):
         # The counter, never the surface's name: a file name is patient

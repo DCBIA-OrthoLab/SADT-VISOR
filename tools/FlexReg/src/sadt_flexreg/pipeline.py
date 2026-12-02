@@ -190,11 +190,18 @@ def merge_patches(surface):
 
     point_data = surface.GetPointData()
     merged = None
-    index = 1
-    while point_data.HasArray("Butterfly{}".format(index)):
+    # Every Butterfly<n> present, whatever the gaps: patch 3 on a mesh with no
+    # patch 2 still belongs to the union, and the union is rebuilt each time so
+    # it never keeps a patch that is gone.
+    indices = []
+    for position in range(point_data.GetNumberOfArrays()):
+        name = point_data.GetArrayName(position) or ""
+        suffix = name[len(BUTTERFLY_ARRAY):]
+        if name.startswith(BUTTERFLY_ARRAY) and suffix.isdigit() and int(suffix) >= 1:
+            indices.append(int(suffix))
+    for index in sorted(set(indices)):
         current = vtk_to_numpy(point_data.GetArray("Butterfly{}".format(index)))
         merged = current.copy() if merged is None else np.logical_or(merged, current)
-        index += 1
 
     if merged is None:
         return surface
